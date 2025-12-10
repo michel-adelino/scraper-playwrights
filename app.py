@@ -1,0 +1,1763 @@
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+from datetime import datetime, timedelta
+from bs4 import BeautifulSoup
+import re
+import os
+from urllib.parse import quote_plus, urlencode
+from celery import group, chord
+from celery.result import AsyncResult
+from sqlalchemy import inspect, text, or_
+import time
+import logging
+import sys
+import uuid
+
+from models import db, AvailabilitySlot, ScrapingTask
+
+# Import celery_app after app is created to avoid circular import
+try:
+    from celery_app import celery_app
+except ImportError:
+    celery_app = None
+
+app = Flask(__name__)
+
+# Enable CORS for React frontend
+CORS(app, resources={r"/*": {"origins": "*"}})
+
+# Database configuration
+basedir = os.path.abspath(os.path.dirname(__file__))
+database_url = os.getenv('DATABASE_URL', f'sqlite:///{os.path.join(basedir, "availability.db")}')
+
+# Configure SQLite for better concurrency
+if database_url.startswith('sqlite'):
+    app.config['SQLALCHEMY_DATABASE_URI'] = database_url
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+        'pool_pre_ping': True,
+        'pool_recycle': 3600,
+        'connect_args': {
+            'timeout': 30,
+            'check_same_thread': False
+        }
+    }
+else:
+    app.config['SQLALCHEMY_DATABASE_URI'] = database_url
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+        'pool_pre_ping': True,
+        'pool_recycle': 3600
+    }
+
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+# Initialize database
+db.init_app(app)
+
+# Enable WAL mode for SQLite after initialization
+if database_url.startswith('sqlite'):
+    try:
+        with app.app_context():
+            with db.engine.connect() as conn:
+                conn.execute(text("PRAGMA journal_mode=WAL"))
+                conn.execute(text("PRAGMA busy_timeout=30000"))
+                conn.commit()
+    except Exception as e:
+        logger = logging.getLogger(__name__)
+        logger.warning(f"Could not enable WAL mode for SQLite: {e}")
+
+# Create tables and ensure latest schema
+with app.app_context():
+    db.create_all()
+    inspector = inspect(db.engine)
+    columns = [col['name'] for col in inspector.get_columns('availability_slots')]
+    if 'booking_url' not in columns:
+        with db.engine.connect() as conn:
+            conn.execute(text("ALTER TABLE availability_slots ADD COLUMN booking_url VARCHAR(500)"))
+
+# Venue lists
+NYC_VENUES = [
+    'swingers_nyc',
+    'electric_shuffle_nyc',
+    'lawn_club_nyc',
+    'spin_nyc',
+    'five_iron_golf_nyc',
+    'lucky_strike_nyc',
+    'easybowl_nyc'
+]
+
+LONDON_VENUES = [
+    'swingers_london',
+    'electric_shuffle_london',
+    'fair_game_canary_wharf',
+    'fair_game_city',
+    'clays_bar',
+    'puttshack',
+    'flight_club_darts',
+    'flight_club_darts_angel',
+    'flight_club_darts_shoreditch',
+    'flight_club_darts_victoria',
+    'f1_arcade'
+]
+
+VENUE_BOOKING_URLS = {
+    'Swingers (NYC)': 'https://www.swingers.club/us/locations/nyc/book-now',
+    'Swingers (London)': 'https://www.swingers.club/uk/book-now',
+    'Electric Shuffle (NYC)': 'https://www.sevenrooms.com/explore/electricshufflenyc/reservations/create/search',
+    'Electric Shuffle (London)': 'https://electricshuffle.com/uk/london/book',
+    'Lawn Club NYC': 'https://www.sevenrooms.com/landing/lawnclubnyc',
+    'Lawn Club (Indoor Gaming)': 'https://www.sevenrooms.com/landing/lawnclubnyc',
+    'Lawn Club (Curling Lawns)': 'https://www.sevenrooms.com/landing/lawnclubnyc',
+    'Lawn Club (Croquet Lawns)': 'https://www.sevenrooms.com/landing/lawnclubnyc',
+    'SPIN (NYC)': 'https://wearespin.com/location/new-york-flatiron/table-reservations/',
+    'Five Iron Golf (NYC)': 'https://booking.fiveirongolf.com/session-length',
+    'Five Iron Golf (NYC - FiDi)': 'https://booking.fiveirongolf.com/session-length',
+    'Five Iron Golf (NYC - Flatiron)': 'https://booking.fiveirongolf.com/session-length',
+    'Five Iron Golf (NYC - Grand Central)': 'https://booking.fiveirongolf.com/session-length',
+    'Five Iron Golf (NYC - Herald Square)': 'https://booking.fiveirongolf.com/session-length',
+    'Five Iron Golf (NYC - Long Island City)': 'https://booking.fiveirongolf.com/session-length',
+    'Five Iron Golf (NYC - Upper East Side)': 'https://booking.fiveirongolf.com/session-length',
+    'Five Iron Golf (NYC - Rockefeller Center)': 'https://booking.fiveirongolf.com/session-length',
+    'Lucky Strike (NYC)': 'https://www.luckystrikeent.com/location/lucky-strike-chelsea-piers/booking/lane-reservation',
+    'Easybowl (NYC)': 'https://www.easybowl.com/bc/LET/booking',
+    'Fair Game (Canary Wharf)': 'https://www.sevenrooms.com/explore/fairgame/reservations/create/search',
+    'Fair Game (City)': 'https://www.sevenrooms.com/explore/fairgamecity/reservations/create/search',
+    'Clays Bar (Canary Wharf)': 'https://clays.bar/book',
+    'Clays Bar (The City)': 'https://clays.bar/book',
+    'Clays Bar (Birmingham)': 'https://clays.bar/book',
+    'Clays Bar (Soho)': 'https://clays.bar/book',
+    'Puttshack (Bank)': 'https://www.puttshack.com/book-golf',
+    'Puttshack (Lakeside)': 'https://www.puttshack.com/book-golf',
+    'Puttshack (White City)': 'https://www.puttshack.com/book-golf',
+    'Puttshack (Watford)': 'https://www.puttshack.com/book-golf',
+    'Flight Club Darts': 'https://flightclubdarts.com/book',
+    'Flight Club Darts (Angel)': 'https://flightclubdarts.com/book',
+    'Flight Club Darts (Shoreditch)': 'https://flightclubdarts.com/book',
+    'Flight Club Darts (Victoria)': 'https://flightclubdarts.com/book',
+    'F1 Arcade': 'https://f1arcade.com/uk/booking/venue/london'
+}
+
+
+def _generate_lawn_club_time_options():
+    """Build ordered list of valid Lawn Club time labels (15-min increments)."""
+    times = []
+    current = datetime.strptime("06:00 AM", "%I:%M %p")
+
+    for _ in range(96):  # 6:00 AM through 5:45 AM next day
+        label = current.strftime("%I:%M %p").lstrip("0")
+        times.append(label)
+        current += timedelta(minutes=15)
+
+    return times
+
+
+LAWN_CLUB_TIME_OPTIONS = _generate_lawn_club_time_options()
+LAWN_CLUB_DURATION_OPTIONS = [
+    "1 hr",
+    "1 hr 30 min",
+    "2 hr",
+    "2 hr 30 min",
+    "3 hr"
+]
+
+
+def normalize_time_value(raw_value):
+    """Convert user-provided time to SevenRooms label format."""
+    if not raw_value:
+        return None
+    cleaned = re.sub(r'\s+', ' ', raw_value.strip()).upper()
+    if cleaned.startswith("0"):
+        cleaned = cleaned[1:]
+    return cleaned
+
+
+def normalize_duration_value(raw_value):
+    """Normalize duration labels for comparison."""
+    if not raw_value:
+        return None
+    return re.sub(r'\s+', ' ', raw_value.strip().lower())
+
+
+def adjust_picker(page, value_selector, increment_selector, decrement_selector, valid_values, target_value, normalize_fn=None):
+    """Use picker arrows to land on requested value (Playwright version)."""
+    from bs4 import BeautifulSoup
+    
+    normalizer = normalize_fn or (lambda v: v)
+    normalized_target = normalizer(target_value)
+
+    normalized_values = [normalizer(val) for val in valid_values]
+    if normalized_target not in normalized_values:
+        raise ValueError(f"Unsupported value '{target_value}' for picker")
+    
+    max_attempts = len(valid_values) * 2
+    for _ in range(max_attempts):
+        content = page.content()
+        soup = BeautifulSoup(content, "html.parser")
+        button = soup.select_one(value_selector)
+        if not button:
+            break
+        
+        value_container = button.find("div")
+        current_value = value_container.get_text(strip=True) if value_container else None
+        normalized_current = normalizer(current_value) if current_value else None
+
+        if normalized_current == normalized_target:
+            return True
+        
+        if normalized_current in normalized_values:
+            current_idx = normalized_values.index(normalized_current)
+            target_idx = normalized_values.index(normalized_target)
+            click_selector = increment_selector if target_idx > current_idx else decrement_selector
+        else:
+            click_selector = increment_selector
+        
+        try:
+            page.click(click_selector)
+        except Exception:
+            pass
+        
+        page.wait_for_timeout(250)
+    
+    return False
+
+
+def build_booking_search_url(venue_name):
+    if not venue_name:
+        return None
+    query = quote_plus(f"{venue_name} booking")
+    return f"https://www.google.com/search?q={query}"
+
+
+def get_booking_url_for_venue(venue_name, explicit_url=None):
+    """Return the deepest known booking URL for a venue, or fall back to search."""
+    if explicit_url:
+        return explicit_url
+    if not venue_name:
+        return None
+    if venue_name in VENUE_BOOKING_URLS:
+        return VENUE_BOOKING_URLS[venue_name]
+    normalized = venue_name.split('(')[0].strip()
+    for known_name, url in VENUE_BOOKING_URLS.items():
+        if normalized and normalized.lower() in known_name.lower():
+            return url
+    return build_booking_search_url(venue_name)
+
+
+def retry_db_operation(func, max_retries=5, delay=0.1):
+    """Retry a database operation if it fails due to database lock"""
+    from sqlalchemy.exc import OperationalError
+    
+    for attempt in range(max_retries):
+        try:
+            return func()
+        except OperationalError as e:
+            error_str = str(e).lower()
+            if 'locked' in error_str or 'database is locked' in error_str:
+                if attempt < max_retries - 1:
+                    wait_time = delay * (2 ** attempt)
+                    time.sleep(wait_time)
+                    continue
+                else:
+                    raise
+            else:
+                raise
+        except Exception as e:
+            raise
+    return None
+
+
+def save_slot_to_db(venue_name, date_str, time, price, status, guests, city, venue_specific_data=None, booking_url=None):
+    """Save or update availability slot in database with retry logic for lock errors"""
+    def _save_operation():
+        date_obj = datetime.strptime(date_str, "%Y-%m-%d").date() if isinstance(date_str, str) else date_str
+        effective_booking_url = get_booking_url_for_venue(venue_name, booking_url)
+        
+        existing = AvailabilitySlot.query.filter_by(
+            venue_name=venue_name,
+            date=date_obj,
+            time=time,
+            guests=guests
+        ).first()
+        
+        if existing:
+            existing.price = price
+            existing.status = status
+            existing.last_updated = datetime.utcnow()
+            if effective_booking_url and existing.booking_url != effective_booking_url:
+                existing.booking_url = effective_booking_url
+            if venue_specific_data:
+                existing.set_venue_specific_data(venue_specific_data)
+            db.session.commit()
+            return existing
+        else:
+            slot = AvailabilitySlot(
+                venue_name=venue_name,
+                date=date_obj,
+                time=time,
+                price=price,
+                status=status,
+                guests=guests,
+                city=city,
+                booking_url=effective_booking_url,
+                timestamp=datetime.utcnow(),
+                last_updated=datetime.utcnow()
+            )
+            if venue_specific_data:
+                slot.set_venue_specific_data(venue_specific_data)
+            db.session.add(slot)
+            db.session.commit()
+            return slot
+    
+    try:
+        return retry_db_operation(_save_operation)
+    except Exception as e:
+        db.session.rollback()
+        logger = logging.getLogger(__name__)
+        logger.error(f"Error saving slot to database after retries: {e}")
+        return None
+
+
+def update_task_status(task_id, status=None, progress=None, current_venue=None, total_slots=None, error=None):
+    """Update scraping task status in database with retry logic for lock errors"""
+    def _update_operation():
+        task = ScrapingTask.query.filter_by(task_id=task_id).first()
+        if task:
+            if status:
+                task.status = status
+            if progress:
+                task.progress = progress
+            if current_venue:
+                task.current_venue = current_venue
+            if total_slots is not None:
+                task.total_slots_found = total_slots
+            if error:
+                task.error = error
+            if status in ['SUCCESS', 'FAILURE']:
+                task.completed_at = datetime.utcnow()
+            db.session.commit()
+            return True
+        return False
+    
+    try:
+        return retry_db_operation(_update_operation)
+    except Exception as e:
+        db.session.rollback()
+        logger = logging.getLogger(__name__)
+        logger.error(f"Error updating task status after retries: {e}")
+        return False
+
+
+def run_scraper_and_save_to_db(scraper_func, venue_name, city, guests, *args, task_id=None, **kwargs):
+    """Run scraper function and save results to database"""
+    logger = logging.getLogger(__name__)
+    
+    print(f"[SCRAPER] Starting scraper for {venue_name} (city: {city}, guests: {guests})", flush=True)
+    logger.info(f"[SCRAPER] Starting scraper for {venue_name} (city: {city}, guests: {guests})")
+    sys.stdout.flush()
+    
+    # Run the scraper function
+    try:
+        logger.info(f"[SCRAPER] Calling scraper function for {venue_name}...")
+        results = scraper_func(*args, **kwargs)
+        logger.info(f"[SCRAPER] Scraper function completed for {venue_name}")
+    except Exception as e:
+        logger.error(f"[SCRAPER] Error in scraper function for {venue_name}: {e}", exc_info=True)
+        if task_id:
+            update_task_status(task_id, status='FAILURE', error=str(e))
+        raise e
+    
+    # Save all results to database
+    slots_saved = 0
+    if not results:
+        results = []
+    
+    logger.info(f"[SCRAPER] {venue_name}: Found {len(results)} items, saving to database...")
+    
+    for item in results:
+        item_venue_name = item.get('website', venue_name)
+        item_city = city
+        if not item_city:
+            if 'nyc' in item_venue_name.lower() or 'new york' in item_venue_name.lower():
+                item_city = 'NYC'
+            else:
+                item_city = 'London'
+        
+        booking_url = item.get('booking_url') or VENUE_BOOKING_URLS.get(item_venue_name) or VENUE_BOOKING_URLS.get(venue_name)
+        venue_specific = item.get('venue_specific_data') if isinstance(item.get('venue_specific_data'), dict) else item.get('venue_specific_data')
+        
+        saved = save_slot_to_db(
+            venue_name=item_venue_name,
+            date_str=item.get('date', ''),
+            time=item.get('time', ''),
+            price=item.get('price', ''),
+            status=item.get('status', 'Available'),
+            guests=guests,
+            city=item_city,
+            venue_specific_data=venue_specific,
+            booking_url=booking_url
+        )
+        if saved:
+            slots_saved += 1
+    
+    logger.info(f"[SCRAPER] {venue_name}: Successfully saved {slots_saved} slots to database")
+    
+    return slots_saved
+
+
+# Import scrapers
+from scrapers import swingers, electric_shuffle, lawn_club, spin, five_iron_golf, lucky_strike, easybowl
+from scrapers import fair_game, clays_bar, puttshack, flight_club_darts, f1_arcade
+
+# Flask Routes
+@app.route('/')
+def index():
+    return jsonify({'message': 'Flask API is running. Use React frontend at http://localhost:3000'})
+
+@app.route('/api/health')
+@app.route('/health')
+def health_check():
+    """Health check endpoint"""
+    try:
+        count = AvailabilitySlot.query.count()
+        return jsonify({
+            'status': 'healthy',
+            'database': 'connected',
+            'total_slots': count
+        })
+    except Exception as e:
+        return jsonify({
+            'status': 'unhealthy',
+            'error': str(e)
+        }), 500
+
+@app.route('/api/test_query')
+def test_query():
+    """Test endpoint to debug query issues"""
+    try:
+        logger = logging.getLogger(__name__)
+        
+        db_uri = app.config.get('SQLALCHEMY_DATABASE_URI', 'unknown')
+        basedir = os.path.abspath(os.path.dirname(__file__))
+        db_file = os.path.join(basedir, "availability.db")
+        db_exists = os.path.exists(db_file)
+        db_size = os.path.getsize(db_file) if db_exists else 0
+        
+        city = request.args.get('city', 'NYC')
+        guests = request.args.get('guests', '6')
+        
+        total_all = AvailabilitySlot.query.count()
+        
+        query1 = AvailabilitySlot.query.filter(
+            AvailabilitySlot.city == city,
+            AvailabilitySlot.guests == int(guests)
+        )
+        count1 = query1.count()
+        slots = query1.limit(5).all()
+        
+        query2 = AvailabilitySlot.query.filter(AvailabilitySlot.city == city)
+        count2 = query2.count()
+        
+        data = []
+        for slot in slots:
+            try:
+                data.append(slot.to_dict())
+            except Exception as e:
+                data.append({'error': str(e), 'slot_id': slot.id})
+        
+        return jsonify({
+            'database_info': {
+                'uri': db_uri,
+                'file_path': db_file,
+                'file_exists': db_exists,
+                'file_size_bytes': db_size
+            },
+            'city': city,
+            'guests': guests,
+            'total_slots_in_db': total_all,
+            'nyc_total': count2,
+            'nyc_with_guests_6': count1,
+            'sample_slots': data
+        })
+    except Exception as e:
+        import traceback
+        return jsonify({'error': str(e), 'traceback': traceback.format_exc()}), 500
+
+@app.route('/api/clear_data', methods=['POST'])
+@app.route('/clear_data', methods=['POST'])
+def api_clear_data():
+    """API endpoint for clearing data"""
+    return clear_data()
+
+@app.route('/run_scraper', methods=['POST'])
+def run_scraper():
+    data = request.get_json()
+    guests = data.get('guests')
+    target_date = data.get('target_date')
+    website = data.get('website', 'swingers_nyc')
+    lawn_club_option = data.get('lawn_club_option')
+    lawn_club_time = data.get('lawn_club_time')
+    lawn_club_duration = data.get('lawn_club_duration')
+    spin_time = data.get('spin_time')
+    clays_location = data.get('clays_location')
+    puttshack_location = data.get('puttshack_location')
+    f1_experience = data.get("f1_experience")
+    
+    if target_date:
+        try:
+            datetime.strptime(target_date, "%Y-%m-%d")
+            if 'T' in target_date or ' ' in target_date:
+                target_date = target_date.split('T')[0].split(' ')[0]
+        except ValueError:
+            return jsonify({'error': f'Invalid date format: {target_date}. Expected YYYY-MM-DD'}), 400
+    
+    if not guests:
+        return jsonify({'error': 'Missing required parameters'}), 400
+    
+    required_date_websites = [
+        'electric_shuffle_nyc', 'electric_shuffle_london', 'lawn_club_nyc', 'spin_nyc', 
+        'five_iron_golf_nyc', 'lucky_strike_nyc', 'easybowl_nyc',
+        'fair_game_canary_wharf', 'fair_game_city', 'clays_bar', 'puttshack', 
+        'flight_club_darts', 'flight_club_darts_angel', 'flight_club_darts_shoreditch', 
+        'flight_club_darts_victoria', 'f1_arcade', 'all_new_york', 'all_london'
+    ]
+    
+    if website in required_date_websites and not target_date:
+        if website in ['all_new_york', 'all_london']:
+            return jsonify({'error': f'{website.replace("_", " ").title()} requires a specific target date'}), 400
+        website_names = {
+            'electric_shuffle_nyc': 'Electric Shuffle NYC',
+            'electric_shuffle_london': 'Electric Shuffle London',
+            'lawn_club_nyc': 'Lawn Club NYC',
+            'spin_nyc': 'SPIN NYC',
+            'five_iron_golf_nyc': 'Five Iron Golf NYC',
+            'lucky_strike_nyc': 'Lucky Strike NYC',
+            'easybowl_nyc': 'Easybowl NYC',
+            'fair_game_canary_wharf': 'Fair Game (Canary Wharf)',
+            'fair_game_city': 'Fair Game (City)',
+            'clays_bar': 'Clays Bar',
+            'puttshack': 'Puttshack',
+            'flight_club_darts': 'Flight Club Darts',
+            'flight_club_darts_angel': 'Flight Club Darts (Angel)',
+            'flight_club_darts_shoreditch': 'Flight Club Darts (Shoreditch)',
+            'flight_club_darts_victoria': 'Flight Club Darts (Victoria)',
+            'f1_arcade': 'F1 Arcade'
+        }
+        return jsonify({'error': f'{website_names[website]} requires a specific target date'}), 400
+    
+    task_id = str(uuid.uuid4())
+    task = ScrapingTask(
+        task_id=task_id,
+        website=website,
+        guests=guests,
+        target_date=datetime.strptime(target_date, "%Y-%m-%d").date() if target_date else None,
+        status='PENDING',
+        progress='Task queued...'
+    )
+    db.session.add(task)
+    db.session.commit()
+    
+    options = {
+        'lawn_club_option': lawn_club_option,
+        'lawn_club_time': lawn_club_time,
+        'lawn_club_duration': lawn_club_duration,
+        'spin_time': spin_time,
+        'clays_location': clays_location,
+        'puttshack_location': puttshack_location,
+        'f1_experience': f1_experience
+    }
+    
+    if website == 'all_new_york':
+        result = scrape_all_venues_task.delay('NYC', guests, target_date, task_id, options)
+    elif website == 'all_london':
+        result = scrape_all_venues_task.delay('London', guests, target_date, task_id, options)
+    else:
+        result = scrape_venue_task.delay(
+            guests=guests,
+            target_date=target_date,
+            website=website,
+            task_id=task_id,
+            **options
+        )
+    
+    return jsonify({
+        'message': 'Scraping started successfully',
+        'task_id': task_id
+    })
+
+@app.route('/task_status/<task_id>')
+def get_task_status(task_id):
+    """Get Celery task status"""
+    try:
+        task = ScrapingTask.query.filter_by(task_id=task_id).first()
+        if not task:
+            return jsonify({'error': 'Task not found'}), 404
+        
+        celery_task = AsyncResult(task_id, app=celery_app)
+        
+        response = {
+            'task_id': task_id,
+            'status': celery_task.state if celery_task.state else task.status,
+            'progress': task.progress,
+            'current_venue': task.current_venue,
+            'total_slots_found': task.total_slots_found,
+            'error': task.error,
+            'duration_seconds': task.duration_seconds,
+            'completed': celery_task.ready() if celery_task else (task.status in ['SUCCESS', 'FAILURE'])
+        }
+        
+        if celery_task:
+            if celery_task.state == 'PENDING':
+                response['status'] = 'PENDING'
+            elif celery_task.state == 'PROGRESS':
+                response['status'] = 'STARTED'
+                if celery_task.info:
+                    response.update(celery_task.info)
+            elif celery_task.state == 'SUCCESS':
+                response['status'] = 'SUCCESS'
+                if celery_task.result:
+                    response['result'] = celery_task.result
+            elif celery_task.state == 'FAILURE':
+                response['status'] = 'FAILURE'
+                response['error'] = str(celery_task.info) if celery_task.info else task.error
+        
+        return jsonify(response)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/scraping_durations')
+@app.route('/scraping_durations')
+def get_scraping_durations():
+    """Get latest scraping durations for each queue"""
+    try:
+        logger = logging.getLogger(__name__)
+        
+        nyc_today_task = None
+        nyc_tomorrow_task = None
+        london_today_task = None
+        london_tomorrow_task = None
+        last_task = None
+        
+        try:
+            nyc_today_task = ScrapingTask.query.filter_by(
+                website='all_nyc_today',
+                status='SUCCESS'
+            ).order_by(ScrapingTask.completed_at.desc()).first()
+        except Exception as e:
+            logger.warning(f"[API] Error fetching nyc_today_task: {e}")
+        
+        try:
+            nyc_tomorrow_task = ScrapingTask.query.filter_by(
+                website='all_nyc_tomorrow',
+                status='SUCCESS'
+            ).order_by(ScrapingTask.completed_at.desc()).first()
+        except Exception as e:
+            logger.warning(f"[API] Error fetching nyc_tomorrow_task: {e}")
+        
+        try:
+            london_today_task = ScrapingTask.query.filter_by(
+                website='all_london_today',
+                status='SUCCESS'
+            ).order_by(ScrapingTask.completed_at.desc()).first()
+        except Exception as e:
+            logger.warning(f"[API] Error fetching london_today_task: {e}")
+        
+        try:
+            london_tomorrow_task = ScrapingTask.query.filter_by(
+                website='all_london_tomorrow',
+                status='SUCCESS'
+            ).order_by(ScrapingTask.completed_at.desc()).first()
+        except Exception as e:
+            logger.warning(f"[API] Error fetching london_tomorrow_task: {e}")
+        
+        try:
+            last_task = ScrapingTask.query.filter(
+                ScrapingTask.status == 'SUCCESS',
+                ScrapingTask.duration_seconds.isnot(None),
+                ScrapingTask.duration_seconds > 0
+            ).order_by(ScrapingTask.completed_at.desc()).first()
+        except Exception as e:
+            logger.warning(f"[API] Error fetching last_task: {e}")
+        
+        def format_task_duration(task):
+            if task and task.duration_seconds:
+                return {
+                    'duration_seconds': task.duration_seconds,
+                    'duration_minutes': round(task.duration_seconds / 60, 2),
+                    'completed_at': task.completed_at.isoformat() if task.completed_at else None,
+                    'total_slots': task.total_slots_found,
+                    'website': task.website
+                }
+            return None
+        
+        durations = {
+            'nyc_today': format_task_duration(nyc_today_task),
+            'nyc_tomorrow': format_task_duration(nyc_tomorrow_task),
+            'london_today': format_task_duration(london_today_task),
+            'london_tomorrow': format_task_duration(london_tomorrow_task),
+            'last_duration': format_task_duration(last_task)
+        }
+        
+        return jsonify(durations)
+    except Exception as e:
+        import traceback
+        logger = logging.getLogger(__name__)
+        error_msg = f"[API ERROR] Exception in get_scraping_durations: {e}"
+        logger.error(error_msg, exc_info=True)
+        traceback.print_exc()
+        return jsonify({
+            'error': str(e),
+            'message': f'Error fetching scraping durations: {str(e)}'
+        }), 500
+
+@app.route('/status')
+def get_status():
+    """Legacy status endpoint"""
+    task = ScrapingTask.query.order_by(ScrapingTask.created_at.desc()).first()
+    if task:
+        return jsonify({
+            'running': task.status == 'STARTED',
+            'progress': task.progress or '',
+            'completed': task.status == 'SUCCESS',
+            'error': task.error,
+            'current_date': task.target_date.isoformat() if task.target_date else '',
+            'total_slots_found': task.total_slots_found,
+            'website': task.website
+        })
+    return jsonify({
+        'running': False,
+        'progress': 'Ready to start scraping...',
+        'completed': False,
+        'error': None,
+        'current_date': '',
+        'total_slots_found': 0,
+        'website': ''
+    })
+
+@app.route('/data')
+@app.route('/api/data')
+def get_data():
+    """Get scraped data from database"""
+    try:
+        city = request.args.get('city')
+        venue_name = request.args.get('venue_name')
+        date_from = request.args.get('date_from')
+        date_to = request.args.get('date_to')
+        status_filter = request.args.get('status')
+        guests = request.args.get('guests')
+        search_term = request.args.get('search', '').lower()
+        
+        limit = request.args.get('limit', type=int)
+        offset = request.args.get('offset', type=int, default=0)
+        
+        if limit is None:
+            limit = 10000
+        elif limit > 50000:
+            limit = 50000
+        
+        logger = logging.getLogger(__name__)
+        
+        debug_msg = f"[API DEBUG] Request params: city={city}, venue_name={venue_name}, date_from={date_from}, date_to={date_to}, guests={guests}, status={status_filter}, limit={limit}, offset={offset}"
+        print(debug_msg, flush=True)
+        logger.info(debug_msg)
+        
+        query = AvailabilitySlot.query
+        
+        if city:
+            city_normalized = city.strip()
+            if city_normalized.upper() in ['NEW YORK', 'NY', 'NYC']:
+                query = query.filter(AvailabilitySlot.city == 'NYC')
+            elif city_normalized.upper() == 'LONDON':
+                query = query.filter(AvailabilitySlot.city == 'London')
+            else:
+                query = query.filter(AvailabilitySlot.city == city_normalized)
+        
+        if venue_name:
+            query = query.filter(AvailabilitySlot.venue_name == venue_name)
+        if date_from:
+            try:
+                date_from_obj = datetime.strptime(date_from, "%Y-%m-%d").date()
+                query = query.filter(AvailabilitySlot.date >= date_from_obj)
+            except ValueError as e:
+                return jsonify({'error': f'Invalid date_from format: {date_from}. Expected YYYY-MM-DD'}), 400
+        if date_to:
+            try:
+                date_to_obj = datetime.strptime(date_to, "%Y-%m-%d").date()
+                query = query.filter(AvailabilitySlot.date <= date_to_obj)
+            except ValueError as e:
+                return jsonify({'error': f'Invalid date_to format: {date_to}. Expected YYYY-MM-DD'}), 400
+        if guests:
+            try:
+                guests_int = int(guests)
+                query = query.filter(AvailabilitySlot.guests == guests_int)
+            except ValueError:
+                pass
+        if status_filter:
+            query = query.filter(AvailabilitySlot.status.ilike(f'%{status_filter}%'))
+        
+        try:
+            total_count = query.count()
+        except Exception as count_error:
+            logger.warning(f"[API DEBUG] Could not get total count: {count_error}")
+            total_count = None
+        
+        slots_query = query.order_by(
+            AvailabilitySlot.date.desc(), 
+            AvailabilitySlot.time,
+            AvailabilitySlot.venue_name
+        )
+        
+        if offset > 0:
+            slots_query = slots_query.offset(offset)
+        slots_query = slots_query.limit(limit)
+        
+        slots = slots_query.all()
+        
+        debug_msg = f"[API DEBUG] Query returned {len(slots)} slots (limit={limit}, offset={offset})"
+        print(debug_msg, flush=True)
+        logger.info(debug_msg)
+        
+        data = []
+        converted_count = 0
+        error_count = 0
+        for slot in slots:
+            try:
+                slot_dict = slot.to_dict()
+                if not slot_dict.get('booking_url'):
+                    slot_dict['booking_url'] = get_booking_url_for_venue(slot_dict.get('venue_name'))
+                data.append(slot_dict)
+                converted_count += 1
+            except Exception as e:
+                error_msg = f"Error converting slot {slot.id} to dict: {e}"
+                print(error_msg, flush=True)
+                logger.error(error_msg, exc_info=True)
+                error_count += 1
+                continue
+        
+        if search_term:
+            data = [
+                item for item in data
+                if search_term in str(item.get('venue_name', '')).lower() or
+                   search_term in str(item.get('date', '')).lower() or
+                   search_term in str(item.get('time', '')).lower() or
+                   search_term in str(item.get('price', '')).lower() or
+                   search_term in str(item.get('status', '')).lower()
+            ]
+        
+        response_data = {
+            'data': data,
+            'total_count': len(data),
+            'limit': limit,
+            'offset': offset
+        }
+        
+        if total_count is not None:
+            response_data['total_available'] = total_count
+        
+        return jsonify(response_data)
+    except Exception as e:
+        import traceback
+        error_msg = f"[API ERROR] Exception in get_data: {e}"
+        print(error_msg, flush=True)
+        logger = logging.getLogger(__name__)
+        logger.error(error_msg, exc_info=True)
+        traceback.print_exc()
+        error_trace = traceback.format_exc()
+        try:
+            return jsonify({
+                'error': str(e),
+                'message': f'Error fetching data: {str(e)}',
+                'traceback': error_trace.split('\n')[-5:] if error_trace else None
+            }), 500
+        except Exception as json_error:
+            print(f"Error creating JSON response: {json_error}")
+            return jsonify({'error': 'Internal server error', 'message': str(e)}), 500
+
+@app.route('/clear_data', methods=['POST'])
+def clear_data():
+    """Clear scraped data from database"""
+    try:
+        data = request.get_json() or {}
+        city = data.get('city')
+        date_from = data.get('date_from')
+        date_to = data.get('date_to')
+        
+        query = AvailabilitySlot.query
+        
+        if city:
+            query = query.filter(AvailabilitySlot.city == city)
+        if date_from:
+            query = query.filter(AvailabilitySlot.date >= datetime.strptime(date_from, "%Y-%m-%d").date())
+        if date_to:
+            query = query.filter(AvailabilitySlot.date <= datetime.strptime(date_to, "%Y-%m-%d").date())
+        
+        count = query.delete()
+        db.session.commit()
+        
+        return jsonify({'message': f'Cleared {count} records successfully'})
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/refresh_data', methods=['POST'])
+def refresh_data():
+    """Manually trigger data refresh"""
+    data = request.get_json() or {}
+    city = data.get('city')
+    guests = data.get('guests', 6)
+    target_date = data.get('target_date')
+    
+    from datetime import date
+    
+    if not target_date:
+        today = date.today()
+        tomorrow = today + timedelta(days=1)
+        dates_to_refresh = [today.isoformat(), tomorrow.isoformat()]
+    else:
+        dates_to_refresh = [target_date] if isinstance(target_date, str) else [target_date]
+    
+    task_ids = []
+    
+    for date_str in dates_to_refresh:
+        task_id = str(uuid.uuid4())
+        task_ids.append(task_id)
+        
+        task = ScrapingTask(
+            task_id=task_id,
+            website=f'refresh_{city or "all"}',
+            guests=guests,
+            target_date=datetime.strptime(date_str, "%Y-%m-%d").date() if isinstance(date_str, str) else date_str,
+            status='PENDING',
+            progress='Task queued...'
+        )
+        db.session.add(task)
+    
+    db.session.commit()
+    
+    options = {}
+    for task_id in task_ids:
+        if city == 'NYC' or not city:
+            scrape_all_venues_task.delay('NYC', guests, dates_to_refresh, task_id, options)
+        if city == 'London' or not city:
+            scrape_all_venues_task.delay('London', guests, dates_to_refresh, task_id, options)
+    
+    return jsonify({
+        'message': f'Refresh tasks started for {len(dates_to_refresh)} date(s)',
+        'task_ids': task_ids
+    })
+
+
+# Celery Tasks
+@celery_app.task(bind=True, name='app.scrape_swingers_task')
+def scrape_swingers_task(self, guests, target_date, task_id=None):
+    """Swingers NYC scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Swingers NYC...', current_venue='Swingers (NYC)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                swingers.scrape_swingers,
+                'Swingers (NYC)',
+                'NYC',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_swingers_uk_task')
+def scrape_swingers_uk_task(self, guests, target_date, task_id=None):
+    """Swingers UK scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Swingers UK...', current_venue='Swingers (London)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                swingers.scrape_swingers_uk,
+                'Swingers (London)',
+                'London',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_electric_shuffle_task')
+def scrape_electric_shuffle_task(self, guests, target_date, task_id=None):
+    """Electric Shuffle NYC scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Electric Shuffle NYC...', current_venue='Electric Shuffle (NYC)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                electric_shuffle.scrape_electric_shuffle,
+                'Electric Shuffle (NYC)',
+                'NYC',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_electric_shuffle_london_task')
+def scrape_electric_shuffle_london_task(self, guests, target_date, task_id=None):
+    """Electric Shuffle London scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Electric Shuffle London...', current_venue='Electric Shuffle (London)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                electric_shuffle.scrape_electric_shuffle_london,
+                'Electric Shuffle (London)',
+                'London',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_lawn_club_task')
+def scrape_lawn_club_task(self, guests, target_date, option, task_id=None, selected_time=None, selected_duration=None):
+    """Lawn Club scraper as Celery task"""
+    with app.app_context():
+        try:
+            # Map option to venue name
+            from scrapers.lawn_club import LAWN_CLUB_VENUE_NAMES
+            venue_name = LAWN_CLUB_VENUE_NAMES.get(option, f'Lawn Club ({option})')
+            
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress=f'Starting to scrape {venue_name}...', current_venue=venue_name)
+            
+            slots_saved = run_scraper_and_save_to_db(
+                lawn_club.scrape_lawn_club,
+                venue_name,
+                'NYC',
+                guests,
+                guests,
+                target_date,
+                option,
+                selected_time,
+                selected_duration,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_spin_task')
+def scrape_spin_task(self, guests, target_date, task_id=None, selected_time=None):
+    """SPIN scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape SPIN NYC...', current_venue='SPIN (NYC)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                spin.scrape_spin,
+                'SPIN (NYC)',
+                'NYC',
+                guests,
+                guests,
+                target_date,
+                selected_time,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_five_iron_golf_task')
+def scrape_five_iron_golf_task(self, guests, target_date, task_id=None, location='fidi'):
+    """Five Iron Golf scraper as Celery task"""
+    with app.app_context():
+        try:
+            # Map location to venue name
+            from scrapers.five_iron_golf import FIVE_IRON_VENUE_NAMES
+            venue_name = FIVE_IRON_VENUE_NAMES.get(location, 'Five Iron Golf (NYC - FiDi)')
+            
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress=f'Starting to scrape {venue_name}...', current_venue=venue_name)
+            
+            slots_saved = run_scraper_and_save_to_db(
+                five_iron_golf.scrape_five_iron_golf,
+                venue_name,
+                'NYC',
+                guests,
+                guests,
+                target_date,
+                location,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_lucky_strike_task')
+def scrape_lucky_strike_task(self, guests, target_date, task_id=None):
+    """Lucky Strike scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Lucky Strike...', current_venue='Lucky Strike (NYC)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                lucky_strike.scrape_lucky_strike,
+                'Lucky Strike (NYC)',
+                'NYC',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_easybowl_task')
+def scrape_easybowl_task(self, guests, target_date, task_id=None):
+    """Easybowl scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Easybowl...', current_venue='Easybowl (NYC)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                easybowl.scrape_easybowl,
+                'Easybowl (NYC)',
+                'NYC',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_fair_game_canary_wharf_task')
+def scrape_fair_game_canary_wharf_task(self, guests, target_date, task_id=None):
+    """Fair Game Canary Wharf scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Fair Game (Canary Wharf)...', current_venue='Fair Game (Canary Wharf)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                fair_game.scrape_fair_game_canary_wharf,
+                'Fair Game (Canary Wharf)',
+                'London',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_fair_game_city_task')
+def scrape_fair_game_city_task(self, guests, target_date, task_id=None):
+    """Fair Game City scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape Fair Game (City)...', current_venue='Fair Game (City)')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                fair_game.scrape_fair_game_city,
+                'Fair Game (City)',
+                'London',
+                guests,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_clays_bar_task')
+def scrape_clays_bar_task(self, location, guests, target_date, task_id=None):
+    """Clays Bar scraper as Celery task"""
+    with app.app_context():
+        try:
+            venue_name = f'Clays Bar ({location or "Canary Wharf"})'
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress=f'Starting to scrape {venue_name}...', current_venue=venue_name)
+            
+            slots_saved = run_scraper_and_save_to_db(
+                clays_bar.scrape_clays_bar,
+                venue_name,
+                'London',
+                guests,
+                location,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_puttshack_task')
+def scrape_puttshack_task(self, location, guests, target_date, task_id=None):
+    """Puttshack scraper as Celery task"""
+    with app.app_context():
+        try:
+            venue_name = f'Puttshack ({location or "Bank"})'
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress=f'Starting to scrape {venue_name}...', current_venue=venue_name)
+            
+            slots_saved = run_scraper_and_save_to_db(
+                puttshack.scrape_puttshack,
+                venue_name,
+                'London',
+                guests,
+                location,
+                guests,
+                target_date,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_flight_club_darts_task')
+def scrape_flight_club_darts_task(self, guests, target_date, venue_id, task_id=None):
+    """Flight Club Darts scraper as Celery task"""
+    with app.app_context():
+        try:
+            venue_names = {
+                "1": "Flight Club Darts",
+                "2": "Flight Club Darts (Angel)",
+                "3": "Flight Club Darts (Shoreditch)",
+                "4": "Flight Club Darts (Victoria)"
+            }
+            venue_name = venue_names.get(venue_id, "Flight Club Darts")
+            
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress=f'Starting to scrape {venue_name}...', current_venue=venue_name)
+            
+            slots_saved = run_scraper_and_save_to_db(
+                flight_club_darts.scrape_flight_club_darts,
+                venue_name,
+                'London',
+                guests,
+                guests,
+                target_date,
+                venue_id,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_f1_arcade_task')
+def scrape_f1_arcade_task(self, guests, target_date, f1_experience, task_id=None):
+    """F1 Arcade scraper as Celery task"""
+    with app.app_context():
+        try:
+            if task_id:
+                update_task_status(task_id, status='STARTED', progress='Starting to scrape F1 Arcade...', current_venue='F1 Arcade')
+            
+            slots_saved = run_scraper_and_save_to_db(
+                f1_arcade.scrape_f1_arcade,
+                'F1 Arcade',
+                'London',
+                guests,
+                guests,
+                target_date,
+                f1_experience,
+                task_id=task_id
+            )
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Found {slots_saved} slots', total_slots=slots_saved)
+            
+            return {'status': 'success', 'slots_found': slots_saved}
+        except Exception as e:
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_venue_task')
+def scrape_venue_task(self, guests, target_date, website, task_id=None, lawn_club_option=None, lawn_club_time=None, lawn_club_duration=None, spin_time=None, clays_location=None, puttshack_location=None, f1_experience=None):
+    """Celery task wrapper for scraping a single venue"""
+    with app.app_context():
+        try:
+            logger = logging.getLogger(__name__)
+            
+            logger.info(f"[VENUE_TASK] Starting scrape for {website} (date: {target_date}, guests: {guests})")
+            
+            if task_id:
+                task = ScrapingTask.query.filter_by(task_id=task_id).first()
+                if not task:
+                    task = ScrapingTask(
+                        task_id=task_id,
+                        website=website,
+                        guests=guests,
+                        target_date=datetime.strptime(target_date, "%Y-%m-%d").date() if target_date else None,
+                        status='STARTED',
+                        progress='Initializing browser...'
+                    )
+                    db.session.add(task)
+                else:
+                    task.status = 'STARTED'
+                    task.progress = 'Initializing browser...'
+                db.session.commit()
+            
+            city = 'NYC' if 'nyc' in website or website in NYC_VENUES else 'London'
+            venue_name_map = {
+                'swingers_nyc': 'Swingers (NYC)',
+                'swingers_london': 'Swingers (London)',
+                'electric_shuffle_nyc': 'Electric Shuffle (NYC)',
+                'electric_shuffle_london': 'Electric Shuffle (London)',
+                'lawn_club_nyc': 'Lawn Club NYC',
+                'spin_nyc': 'SPIN (NYC)',
+                'five_iron_golf_nyc': 'Five Iron Golf (NYC)',
+                'lucky_strike_nyc': 'Lucky Strike (NYC)',
+                'easybowl_nyc': 'Easybowl (NYC)',
+                'fair_game_canary_wharf': 'Fair Game (Canary Wharf)',
+                'fair_game_city': 'Fair Game (City)',
+                'clays_bar': f'Clays Bar ({clays_location or "Canary Wharf"})',
+                'puttshack': f'Puttshack ({puttshack_location or "Bank"})',
+                'flight_club_darts': 'Flight Club Darts',
+                'flight_club_darts_angel': 'Flight Club Darts (Angel)',
+                'flight_club_darts_shoreditch': 'Flight Club Darts (Shoreditch)',
+                'flight_club_darts_victoria': 'Flight Club Darts (Victoria)',
+                'f1_arcade': 'F1 Arcade'
+            }
+            
+            if website == 'swingers_nyc':
+                result = scrape_swingers_task(guests, target_date, task_id)
+            elif website == 'swingers_london':
+                result = scrape_swingers_uk_task(guests, target_date, task_id)
+            elif website == 'electric_shuffle_nyc':
+                if not target_date:
+                    raise ValueError("Electric Shuffle NYC requires a specific target date")
+                result = scrape_electric_shuffle_task(guests, target_date, task_id)
+            elif website == 'electric_shuffle_london':
+                if not target_date:
+                    raise ValueError("Electric Shuffle London requires a specific target date")
+                result = scrape_electric_shuffle_london_task(guests, target_date, task_id)
+            elif website == 'lawn_club_nyc':
+                if not target_date:
+                    raise ValueError("Lawn Club NYC requires a specific target date")
+                option = lawn_club_option or "Curling Lawns & Cabins"
+                result = scrape_lawn_club_task(guests, target_date, option, task_id, lawn_club_time, lawn_club_duration)
+            elif website == 'spin_nyc':
+                if not target_date:
+                    raise ValueError("SPIN NYC requires a specific target date")
+                result = scrape_spin_task(guests, target_date, task_id, spin_time)
+            elif website == 'five_iron_golf_nyc':
+                if not target_date:
+                    raise ValueError("Five Iron Golf NYC requires a specific target date")
+                result = scrape_five_iron_golf_task(guests, target_date, task_id)
+            elif website == 'lucky_strike_nyc':
+                if not target_date:
+                    raise ValueError("Lucky Strike NYC requires a specific target date")
+                result = scrape_lucky_strike_task(guests, target_date, task_id)
+            elif website == 'easybowl_nyc':
+                if not target_date:
+                    raise ValueError("Easybowl NYC requires a specific target date")
+                result = scrape_easybowl_task(guests, target_date, task_id)
+            elif website == 'fair_game_canary_wharf':
+                if not target_date:
+                    raise ValueError("Fair Game (Canary Wharf) requires a specific target date")
+                result = scrape_fair_game_canary_wharf_task(guests, target_date, task_id)
+            elif website == 'fair_game_city':
+                if not target_date:
+                    raise ValueError("Fair Game (City) requires a specific target date")
+                result = scrape_fair_game_city_task(guests, target_date, task_id)
+            elif website == 'clays_bar':
+                if not target_date:
+                    raise ValueError("Clays Bar requires a specific target date")
+                location = clays_location or "Canary Wharf"
+                result = scrape_clays_bar_task(location, guests, target_date, task_id)
+            elif website == 'puttshack':
+                if not target_date:
+                    raise ValueError("Puttshack requires a specific target date")
+                location = puttshack_location or "Bank"
+                result = scrape_puttshack_task(location, guests, target_date, task_id)
+            elif website == 'flight_club_darts':
+                if not target_date:
+                    raise ValueError("Flight Club Darts requires a specific target date")
+                result = scrape_flight_club_darts_task(guests, target_date, "1", task_id)
+            elif website == 'flight_club_darts_angel':
+                if not target_date:
+                    raise ValueError("Flight Club Darts (Angel) requires a specific target date")
+                result = scrape_flight_club_darts_task(guests, target_date, "2", task_id)
+            elif website == 'flight_club_darts_shoreditch':
+                if not target_date:
+                    raise ValueError("Flight Club Darts (Shoreditch) requires a specific target date")
+                result = scrape_flight_club_darts_task(guests, target_date, "3", task_id)
+            elif website == 'flight_club_darts_victoria':
+                if not target_date:
+                    raise ValueError("Flight Club Darts (Victoria) requires a specific target date")
+                result = scrape_flight_club_darts_task(guests, target_date, "4", task_id)
+            elif website == 'f1_arcade':
+                if not target_date:
+                    raise ValueError("F1 Arcade requires a specific target date")
+                experience = f1_experience or "Team Racing"
+                result = scrape_f1_arcade_task(guests, target_date, experience, task_id)
+            else:
+                logger.error(f"[VENUE_TASK] {website}: Unknown website!")
+                raise ValueError(f"Unknown website: {website}")
+            
+            slots_found = result.get("slots_found", 0) if isinstance(result, dict) else 0
+            logger.info(f"[VENUE_TASK] {website}: Completed scraping, found {slots_found} slots")
+            
+            if task_id:
+                update_task_status(task_id, status='SUCCESS', progress=f'Scraping completed! Found {slots_found} slots')
+            
+            return result
+            
+        except Exception as e:
+            logger = logging.getLogger(__name__)
+            logger.error(f"[VENUE_TASK] {website}: Error during scraping: {e}", exc_info=True)
+            if task_id:
+                update_task_status(task_id, status='FAILURE', error=str(e))
+            raise e
+
+
+@celery_app.task(bind=True, name='app.scrape_all_venues_task')
+def scrape_all_venues_task(self, city, guests, target_date, task_id=None, options=None):
+    """Scrape all venues in a city for one or more dates simultaneously using Celery chord"""
+    with app.app_context():
+        import time
+        start_time = time.time()
+        
+        try:
+            logger = logging.getLogger(__name__)
+            
+            if isinstance(target_date, str):
+                target_dates = [target_date]
+            elif isinstance(target_date, list):
+                target_dates = target_date
+            else:
+                raise ValueError(f"target_date must be a string or list, got {type(target_date)}")
+            
+            if not task_id:
+                task_id = self.request.id
+            
+            task = ScrapingTask.query.filter_by(task_id=task_id).first()
+            if not task:
+                from datetime import date
+                city_lower = city.lower()
+                today = date.today()
+                
+                if len(target_dates) == 1:
+                    target_date_obj = datetime.strptime(target_dates[0], "%Y-%m-%d").date()
+                    if target_date_obj == today:
+                        date_type = 'today'
+                    elif target_date_obj == today + timedelta(days=1):
+                        date_type = 'tomorrow'
+                    else:
+                        date_type = target_date_obj.isoformat()
+                else:
+                    first_date = datetime.strptime(target_dates[0], "%Y-%m-%d").date()
+                    last_date = datetime.strptime(target_dates[-1], "%Y-%m-%d").date()
+                    date_type = f'{len(target_dates)}days_{first_date.isoformat()}_{last_date.isoformat()}'
+                
+                if city_lower in ['nyc', 'new york']:
+                    website_name = f'all_nyc_{date_type}'
+                elif city_lower == 'london':
+                    website_name = f'all_london_{date_type}'
+                else:
+                    website_name = f'all_{city_lower.replace(" ", "_")}_{date_type}'
+                
+                task = ScrapingTask(
+                    task_id=task_id,
+                    website=website_name,
+                    guests=guests,
+                    target_date=datetime.strptime(target_dates[0], "%Y-%m-%d").date() if target_dates else None,
+                    status='STARTED',
+                    progress=f'Starting to scrape all {city} venues for {len(target_dates)} date(s)...'
+                )
+                db.session.add(task)
+                db.session.commit()
+            else:
+                task.status = 'STARTED'
+                task.progress = f'Starting to scrape all {city} venues for {len(target_dates)} date(s)...'
+                db.session.commit()
+            
+            if city.lower() == 'nyc' or city.lower() == 'new york':
+                venues = NYC_VENUES
+                city_name = 'NYC'
+            elif city.lower() == 'london':
+                venues = LONDON_VENUES
+                city_name = 'London'
+            else:
+                raise ValueError(f"Unknown city: {city}")
+            
+            options = options or {}
+            
+            venue_tasks = []
+            for venue in venues:
+                for date_str in target_dates:
+                    venue_task_id = f"{task_id}_{venue}_{date_str}" if task_id else None
+                    venue_tasks.append(
+                        scrape_venue_task.s(
+                            guests=guests,
+                            target_date=date_str,
+                            website=venue,
+                            task_id=venue_task_id,
+                            lawn_club_option=options.get('lawn_club_option'),
+                            lawn_club_time=options.get('lawn_club_time'),
+                            lawn_club_duration=options.get('lawn_club_duration'),
+                            spin_time=options.get('spin_time'),
+                            clays_location=options.get('clays_location'),
+                            puttshack_location=options.get('puttshack_location'),
+                            f1_experience=options.get('f1_experience')
+                        )
+                    )
+            
+            total_tasks = len(venue_tasks)
+            
+            callback = update_parent_task_duration.s(parent_task_id=task_id, total_tasks=total_tasks)
+            job = chord(venue_tasks)(callback)
+            
+            task.status = 'SUBMITTED'
+            task.progress = f'Submitted {total_tasks} scraping tasks for {len(venues)} {city_name} venues across {len(target_dates)} dates. Tasks are running in parallel.'
+            db.session.commit()
+            
+            return {
+                'status': 'submitted', 
+                'tasks_submitted': total_tasks,
+                'venues': len(venues), 
+                'dates': len(target_dates),
+                'message': f'Submitted {total_tasks} scraping tasks. Results will be saved to database as tasks complete.'
+            }
+            
+        except Exception as e:
+            logger = logging.getLogger(__name__)
+            logger.error(f"[SCRAPE_ALL] Error in scrape_all_venues_task: {e}", exc_info=True)
+            
+            end_time = time.time()
+            duration_seconds = end_time - start_time
+            
+            task = ScrapingTask.query.filter_by(task_id=task_id).first()
+            if task:
+                task.duration_seconds = duration_seconds
+                task.completed_at = datetime.utcnow()
+                task.status = 'FAILURE'
+                task.error = str(e)
+                db.session.commit()
+            raise e
+
+
+@celery_app.task(bind=True, name='app.update_parent_task_duration')
+def update_parent_task_duration(self, results, parent_task_id=None, total_tasks=None):
+    """Callback task to update parent task duration when all child tasks complete"""
+    with app.app_context():
+        import time
+        logger = logging.getLogger(__name__)
+        
+        try:
+            if not parent_task_id:
+                parent_task_id = self.request.kwargs.get('parent_task_id')
+            if not total_tasks:
+                total_tasks = self.request.kwargs.get('total_tasks')
+            
+            if not parent_task_id:
+                logger.error(f"[DURATION_CALLBACK] No parent_task_id provided!")
+                return
+            
+            total_tasks = total_tasks or (len(results) if results else 0)
+            
+            task = ScrapingTask.query.filter_by(task_id=parent_task_id).first()
+            if not task:
+                logger.error(f"[DURATION_CALLBACK] Parent task {parent_task_id} not found!")
+                return
+            
+            if task.created_at:
+                end_time = datetime.utcnow()
+                duration_timedelta = end_time - task.created_at
+                duration_seconds = duration_timedelta.total_seconds()
+                
+                successful = 0
+                failed = 0
+                if results:
+                    for r in results:
+                        if hasattr(r, 'successful'):
+                            try:
+                                if r.successful():
+                                    successful += 1
+                                else:
+                                    failed += 1
+                            except:
+                                failed += 1
+                        elif r is not None:
+                            successful += 1
+                        else:
+                            failed += 1
+                else:
+                    successful = total_tasks
+                
+                task.duration_seconds = duration_seconds
+                task.completed_at = end_time
+                task.status = 'SUCCESS'
+                task.progress = f'All {total_tasks} scraping tasks completed! ({successful} successful, {failed} failed)'
+                db.session.commit()
+        except Exception as e:
+            logger.error(f"[DURATION_CALLBACK] Error updating parent task duration: {e}", exc_info=True)
+
+
+@celery_app.task(bind=True, name='app.refresh_all_venues_task')
+def refresh_all_venues_task(self):
+    """Periodic task to refresh all venues"""
+    with app.app_context():
+        try:
+            from datetime import date
+            logger = logging.getLogger(__name__)
+            
+            today = date.today()
+            dates_to_refresh = [today + timedelta(days=i) for i in range(30)]
+            guests = 6
+            
+            days_per_chunk = 5
+            num_chunks = (len(dates_to_refresh) + days_per_chunk - 1) // days_per_chunk
+            
+            tasks_created = 0
+            
+            for chunk_idx in range(num_chunks):
+                start_idx = chunk_idx * days_per_chunk
+                end_idx = min(start_idx + days_per_chunk, len(dates_to_refresh))
+                chunk_dates = dates_to_refresh[start_idx:end_idx]
+                date_strings = [d.isoformat() for d in chunk_dates]
+                
+                scrape_all_venues_task.delay('NYC', guests, date_strings, None, None)
+                tasks_created += 1
+            
+            for chunk_idx in range(num_chunks):
+                start_idx = chunk_idx * days_per_chunk
+                end_idx = min(start_idx + days_per_chunk, len(dates_to_refresh))
+                chunk_dates = dates_to_refresh[start_idx:end_idx]
+                date_strings = [d.isoformat() for d in chunk_dates]
+                
+                scrape_all_venues_task.delay('London', guests, date_strings, None, None)
+                tasks_created += 1
+            
+            return {'status': 'success', 'dates_refreshed': len(dates_to_refresh), 'tasks_created': tasks_created}
+        except Exception as e:
+            logger = logging.getLogger(__name__)
+            logger.error(f"[REFRESH] Error in refresh_all_venues_task: {e}", exc_info=True)
+            raise e
+
+
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0', port=8010)
+
